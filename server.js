@@ -17,25 +17,42 @@ const { WebSocketServer } = require("ws");
 const PORT = process.env.PORT || 8080;
 const TECH_PASSWORD = process.env.TECH_PASSWORD || "";
 const ORG_KEY = process.env.ORG_KEY || "";
-const DATA_DIR = process.env.DATA_DIR || path.join(os.homedir(), ".remotedesk-data");
-const DB_FILE = path.join(DATA_DIR, "computers.json");
+// primeira pasta gravável entre as candidatas
+function pickDataDir() {
+  const candidates = [process.env.DATA_DIR, path.join(os.homedir(), ".remotedesk-data"),
+    path.join(__dirname, "data"), path.join(os.tmpdir(), "remotedesk-data")].filter(Boolean);
+  for (const dir of candidates) {
+    try { fs.mkdirSync(dir, { recursive: true }); fs.accessSync(dir, fs.constants.W_OK); return dir; } catch {}
+  }
+  return null;
+}
+const DATA_DIR = pickDataDir();
+const DB_FILE = DATA_DIR && path.join(DATA_DIR, "computers.json");
 const INDEX = path.join(__dirname, "server", "static", "index.html");
 const TOKEN_TTL = 5 * 365 * 24 * 3600 * 1000; // o técnico fica logado até clicar em Sair
 
 const rooms = new Map(); // id -> { password, agent, viewer, unattended }
 
 // ---------- lista persistente de computadores ----------
-let computers = {}; // id -> { name, secretHash, lastSeen }
-try { computers = JSON.parse(fs.readFileSync(DB_FILE, "utf8")); } catch {}
-let saveTimer;
-function save() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.writeFileSync(DB_FILE, JSON.stringify(computers));
-    } catch (e) { console.error("falha ao salvar lista:", e.message); }
-  }, 500);
+// id -> { name, clientName, secretHash, lastSeen }
+// O arquivo é lido a cada operação (e gravado de forma atômica), para que várias cópias do
+// servidor rodando ao mesmo tempo enxerguem as mesmas alterações.
+let memory = {};
+function readDb() {
+  if (!DB_FILE) return memory;
+  try { memory = JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
+  catch (e) { if (e.code !== "ENOENT") console.error("falha ao ler lista:", e.message); }
+  return memory;
+}
+function writeDb(db) {
+  memory = db;
+  if (!DB_FILE) return false;
+  try {
+    const tmp = `${DB_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(db));
+    fs.renameSync(tmp, DB_FILE);
+    return true;
+  } catch (e) { console.error("falha ao salvar lista:", e.message); return false; }
 }
 
 // ---------- utilitários ----------
@@ -103,7 +120,7 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, servers);
     }
-    if (url === "/health") return res.writeHead(200).end(`ok pid=${process.pid} salas=${rooms.size}`);
+    if (url === "/health") return res.writeHead(200).end(`ok pid=${process.pid} salas=${rooms.size} db=${DB_FILE ? "disco" : "memoria"}`);
 
     if (req.method === "POST" && url === "/api/login") {
       if (!TECH_PASSWORD) return json(res, 503, { error: "TECH_PASSWORD não configurada no servidor" });
@@ -116,23 +133,25 @@ const server = http.createServer(async (req, res) => {
     if (url.startsWith("/api/computers")) {
       if (!authed(req)) return json(res, 401, { error: "Não autorizado" });
       const parts = url.split("/").filter(Boolean); // api, computers, :id, [rename]
+      const db = readDb();
       if (req.method === "GET" && parts.length === 2) {
-        const list = Object.entries(computers).map(([id, c]) => ({
+        const list = Object.entries(db).map(([id, c]) => ({
           id, name: c.name, online: !!rooms.get(id)?.unattended, lastSeen: c.lastSeen,
         }));
         return json(res, 200, list.sort((a, b) => a.name.localeCompare(b.name)));
       }
       const id = parts[2];
-      if (id && computers[id]) {
+      if (id && db[id]) {
         if (req.method === "DELETE" && parts.length === 3) {
-          delete computers[id]; save();
-          return json(res, 200, { ok: true });
+          delete db[id];
+          return writeDb(db) ? json(res, 200, { ok: true }) : json(res, 500, { error: "Não foi possível salvar no servidor" });
         }
         if (req.method === "POST" && parts[3] === "rename") {
           const { name } = await readJson(req);
-          if (!name) return json(res, 400, { error: "Nome vazio" });
-          computers[id].name = String(name).slice(0, 60); save();
-          return json(res, 200, { ok: true });
+          if (!name || !String(name).trim()) return json(res, 400, { error: "Nome vazio" });
+          db[id].name = String(name).trim().slice(0, 60);
+          return writeDb(db) ? json(res, 200, { ok: true, name: db[id].name })
+                             : json(res, 500, { error: "Não foi possível salvar no servidor" });
         }
       }
       return json(res, 404, { error: "Não encontrado" });
@@ -162,7 +181,8 @@ const fail = (ws, message) => { send(ws, { type: "error", message }); ws.close()
 function register(ws, data) {
   const id = String(data.id).replace(/\D/g, "");
   if (!id) return fail(ws, "ID inválido"), null;
-  const known = computers[id];
+  const db = readDb();
+  const known = db[id];
   const secret = typeof data.deviceSecret === "string" ? data.deviceSecret : "";
   const owner = known && secret.length >= 16 && eqExact(sha(secret), known.secretHash);
 
@@ -170,12 +190,19 @@ function register(ws, data) {
     if (!ORG_KEY || !eqExact(data.orgKey || "", ORG_KEY)) return fail(ws, "Código de ativação inválido"), null;
     if (secret.length < 16) return fail(ws, "Registro inválido"), null;
     if (known && !owner) return fail(ws, "Este ID já pertence a outro computador"), null;
-    computers[id] = { name: String(data.name || known?.name || id).slice(0, 60), secretHash: sha(secret), lastSeen: Date.now() };
-    save();
+    // O nome dado pelo técnico prevalece: o cliente só o altera se mudar o nome no próprio programa.
+    const clientName = String(data.name || "").trim().slice(0, 60);
+    let name;
+    if (!known) name = clientName || id;
+    else if (known.clientName === undefined) name = known.name;                     // lista antiga: mantém
+    else if (clientName && clientName !== known.clientName) name = clientName;      // cliente renomeou
+    else name = known.name;                                                         // técnico renomeou: mantém
+    db[id] = { name, clientName: clientName || known?.clientName || "", secretHash: sha(secret), lastSeen: Date.now() };
+    writeDb(db);
   } else if (known) {
     if (!owner) return fail(ws, "Este ID já pertence a outro computador"), null;
-    delete computers[id]; // o próprio cliente desativou o acesso permanente
-    save();
+    delete db[id]; // o próprio cliente removeu o vínculo
+    writeDb(db);
   }
   rooms.set(id, { password: String(data.password), agent: ws, viewer: null, unattended: !!data.unattended });
   return id;
@@ -199,7 +226,8 @@ function onAgent(ws) {
     if (room && room.agent === ws) {
       if (room.viewer) room.viewer.close();
       rooms.delete(id);
-      if (computers[id]) { computers[id].lastSeen = Date.now(); save(); }
+      const db = readDb();
+      if (db[id]) { db[id].lastSeen = Date.now(); writeDb(db); }
     }
   });
 }

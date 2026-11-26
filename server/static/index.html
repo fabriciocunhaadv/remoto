@@ -120,11 +120,20 @@ async function loadList() {
     const ren = document.createElement("button"); ren.className = "ghost"; ren.textContent = "✎"; ren.title = "Renomear";
     ren.onclick = async () => {
       const n = prompt("Novo nome:", c.name);
-      if (n && n.trim()) { await api(`/api/computers/${c.id}/rename`, {method: "POST", body: JSON.stringify({name: n.trim()})}); loadList(); }
+      if (n && n.trim()) {
+        const r = await api(`/api/computers/${c.id}/rename`, {method: "POST", body: JSON.stringify({name: n.trim()})});
+        if (!r.ok) setErr((await r.json().catch(() => ({}))).error || "Não foi possível renomear");
+        else setErr();
+        loadList();
+      }
     };
     const del = document.createElement("button"); del.className = "ghost"; del.textContent = "✕"; del.title = "Remover da lista";
     del.onclick = async () => {
-      if (confirm(`Remover "${c.name}" da lista?`)) { await api(`/api/computers/${c.id}`, {method: "DELETE"}); loadList(); }
+      if (confirm(`Remover "${c.name}" da lista?`)) {
+        const r = await api(`/api/computers/${c.id}`, {method: "DELETE"});
+        if (!r.ok) setErr((await r.json().catch(() => ({}))).error || "Não foi possível remover");
+        loadList();
+      }
     };
     row.append(dot, info, go, ren, del);
     box.append(row);
